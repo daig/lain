@@ -1043,6 +1043,32 @@ import Testing
         #expect(displays.peak == 1 && displays.live == 1 && displays.created == 2)
         await #expect(throws: (any Error).self) { try await second.value }
     }
+
+    @Test func pausedHostAnswersBusyWithPausedReasonUntilResumed() async throws {
+        let secret = ChannelAuth.randomBytes(32)
+        let rig = try Rig(stored: [Self.serial: secret])
+        defer { rig.tearDown() }
+        let port = try #require(await rig.listening())
+
+        let first = try await WiFiIPad.connect(port: port, secret: secret)
+        defer { first.link.close() }
+        #expect(first.helloAck != nil)
+        #expect(await rig.reaches(.connected(deviceModel: "iPad16,6", via: first.link.transport)))
+
+        rig.session.restoreHostDisplay()
+        #expect(await rig.reaches(.paused))
+        #expect(await first.closed.next(within: 3) == true)
+
+        let whilePaused = try await WiFiIPad.connect(port: port, secret: secret)
+        defer { whilePaused.link.close() }
+        #expect(whilePaused.reply == .error(ErrorMessage(code: .busy, message: "paused on the host")))
+
+        rig.session.resumeConnections()
+        #expect(await rig.reaches(.waitingForIPad))
+        let resumed = try await WiFiIPad.connect(port: port, secret: secret)
+        defer { resumed.link.close() }
+        #expect(resumed.helloAck != nil)
+    }
 }
 
 /// `IOPMPowerAssertions`' counting, without IOKit (§5.5 Power): held while begins outnumber ends.

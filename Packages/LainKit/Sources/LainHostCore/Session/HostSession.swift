@@ -613,10 +613,16 @@ public final class HostSession: Sendable {
     }
 
     private func attached(_ device: USBMuxDevice) {
+        enum AttachOutcome: Sendable {
+            case stopped
+            case paused
+            case queued
+            case dialed(previous: (task: Task<Void, Never>, connection: HostConnection?)?, ahead: Int?)
+        }
         let now = ContinuousClock.now
-        let (replaced, ahead, change) = state.withLock {
-            s -> ((task: Task<Void, Never>, connection: HostConnection?)??, Int?, (status: HostStatus, sequence: UInt64)?) in
-            guard !s.stopped else { return (.none, nil, nil) }
+        let (outcome, change) = state.withLock {
+            s -> (AttachOutcome, (status: HostStatus, sequence: UInt64)?) in
+            guard !s.stopped else { return (.stopped, nil) }
             s.usbmuxDown = false
             s.attached.removeAll { $0.deviceID == device.deviceID }
             s.attached.append(device)
@@ -626,33 +632,39 @@ public final class HostSession: Sendable {
             // its turn. Automatic redials, the next device in line and Wi-Fi links still wait the backoff out.
             let ownersReset = device.serialNumber == s.captureFailedPeer
             if ownersReset { s.resetCaptureBackoff() }
-            guard !s.paused else { return (.none, nil, s.refreshStatus()) }
+            guard !s.paused else { return (.paused, s.refreshStatus()) }
             // One iPad at a time: another device waits its turn; the same one re-attaching replaces itself.
             // The owner's reset goes ahead of a device whose loop is only waiting the backoff out (asleep: no
             // link, no handshake), which would sleep until the old deadline; that device keeps its place in line.
             var ahead: Int?
             if let current = s.device, current.id != device.deviceID {
-                guard ownersReset, s.backingOff == current.generation else { return (.none, nil, s.refreshStatus()) }
+                guard ownersReset, s.backingOff == current.generation else { return (.queued, s.refreshStatus()) }
                 ahead = current.id
             }
             let previous = s.device.map { d in (d.task, s.takeLive(ownedBy: .usb(generation: d.generation))) }
             dial(device, in: &s)
-            return (.some(previous), ahead, s.refreshStatus())
+            return (.dialed(previous: previous, ahead: ahead), s.refreshStatus())
         }
-        guard let replaced else {
+        switch outcome {
+        case .stopped:
+            return
+        case .paused:
+            publish(change)
+            log.notice("device \(device.deviceID) attached; connections are paused")
+        case .queued:
             publish(change)
             log.notice("device \(device.deviceID) attached; waiting its turn (another device is in use)")
-            return
-        }
-        if let replaced {
-            replaced.task.cancel()
-            replaced.connection?.finish()   // before the new loop can connect: the sink and power are shared
-        }
-        publish(change)
-        if let ahead {
-            log.notice("iPad attached: device \(device.deviceID), dialed ahead of device \(ahead) (waiting out the capture backoff)")
-        } else {
-            log.notice("iPad attached: device \(device.deviceID)")
+        case .dialed(let previous, let ahead):
+            if let previous {
+                previous.task.cancel()
+                previous.connection?.finish()   // before the new loop can connect: the sink and power are shared
+            }
+            publish(change)
+            if let ahead {
+                log.notice("iPad attached: device \(device.deviceID), dialed ahead of device \(ahead) (waiting out the capture backoff)")
+            } else {
+                log.notice("iPad attached: device \(device.deviceID)")
+            }
         }
     }
 

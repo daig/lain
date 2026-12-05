@@ -66,8 +66,9 @@ public final class ClientSession: Sendable {
         case versionMismatch(hostName: String?, gap: VersionGap)
         /// Local Network access is off for lain: browsing or dialing was refused (TN3179).
         case localNetworkDenied
-        /// The Mac answered `Error(busy)` (it has another session, e.g. over USB); retrying later.
-        case hostBusy(hostName: String)
+        /// The Mac answered `Error(busy)` (e.g. paused, a USB session, capture backoff, or another client);
+        /// retrying later.
+        case hostBusy(hostName: String, reason: String? = nil)
         /// The Mac's Wi-Fi listener refused this iPad's key twice in a row (TLS: no PSK under our identity,
         /// or another key under it), and nothing else in sight can be dialed: it lost or replaced the
         /// pairing. One USB session pairs again; the loop keeps retrying meanwhile.
@@ -280,8 +281,8 @@ enum Via: Sendable {
 /// How a link went, for the Wi-Fi loop's backoff (§7.7 D29).
 struct LinkOutcome: Sendable, Equatable {
     var gotHelloAck = false
-    /// The last `Error` the Mac sent (`busy`: it has another session).
-    var error: ErrorMessage.Code?
+    /// The last `Error` the Mac sent (`busy`: why it refused the session).
+    var error: ErrorMessage?
     /// Over Wi-Fi, `HelloAck` named another host than the one dialed.
     var wrongHost = false
 }
@@ -546,7 +547,7 @@ final class SessionCore: @unchecked Sendable {
                 state.update({ $0.setup = setup }, publish: publishInfo)
             case .error(let e):
                 log.error("the Mac refused the session: \(String(describing: e.code), privacy: .public) \(e.message, privacy: .public)")
-                state.outcome.withLock { $0.error = e.code }
+                state.outcome.withLock { $0.error = e }
             default:
                 break
             }
@@ -620,6 +621,11 @@ final class SessionCore: @unchecked Sendable {
         case .usb(let peer, let paired, let secret):
             if recordForWiFi(hostId: ack.hostId, peer: peer, paired: paired, secret: secret) {
                 wifi?.config.lastHost.set(ack.hostId)
+                // If Wi-Fi was pinned to a different host, return to Automatic so unplugging the cable
+                // hands off to this host instead of silently filtering it out.
+                if let selected = wifi?.config.lastHost.selected(), selected != ack.hostId {
+                    wifi?.config.lastHost.setSelected(nil)
+                }
             }
         case .wifi(let host):
             wifiSessionStarted(host)   // no secret is written: Wi-Fi never pairs (D13)
@@ -668,7 +674,11 @@ final class SessionCore: @unchecked Sendable {
         w.paused = false
         w.config.lastHost.setSelected(id)
         log.notice("host picked: \(id ?? "automatic", privacy: .public)")
-        // A Wi-Fi link to another Mac makes way at once; the cable always stays.
+        // A Wi-Fi link or in-flight dial to another Mac makes way at once; the cable always stays.
+        if let id, let d = w.dialing, d.host.hostId != id {
+            d.task.cancel()
+            w.dialing = nil
+        }
         if let id, let c = current, !c.via.isUSB, c.hostId != id { redialWiFi(because: "to switch hosts") }
         redialNow()
     }
@@ -782,6 +792,8 @@ final class SessionCore: @unchecked Sendable {
         w.config.path = path
         w.config.options.radioPriority = radioPriority
         log.notice("Wi-Fi: path \(path.rawValue, privacy: .public), radio priority \(radioPriority.rawValue, privacy: .public)")
+        w.dialing?.task.cancel()
+        w.dialing = nil
         if let c = current, !c.via.isUSB { redialWiFi(because: "for the new path and radio priority") }
         redialNow()
     }
@@ -797,12 +809,9 @@ final class SessionCore: @unchecked Sendable {
         log.notice("Wi-Fi link closed \(why, privacy: .public)")
     }
 
-    /// An explicit switch waits for no grace or backoff.
+    /// An explicit switch waits for no grace, dial backoff, or discovery retry backoff.
     private func redialNow() {
-        guard let w = wifi else { return }
-        w.graceUntil = 0
-        w.backoffUntil = 0
-        resetWakeOnLAN(now: MonotonicClock.now())
+        resetWiFiForRedial()
         evaluateWiFi()
         publish()
     }

@@ -330,8 +330,8 @@ final class WiFiLoop {
     var backoffUntil: UInt64 = 0
     var linkFailures: Backoff
     var services: [NWEndpoint: Service] = [:]
-    /// The Mac that answered `Error(busy)`, shown while `backoffUntil` runs.
-    var busyHost: String?
+    /// The Mac that answered `Error(busy)` and why, shown while `backoffUntil` runs.
+    var busyHost: (name: String, reason: String?)?
     /// A dial found Local Network access off.
     var dialDenied = false
     /// Wake-on-LAN attempts sent during the current search, and when the next one may go out (ns).
@@ -379,6 +379,25 @@ extension SessionCore {
         guard let w = wifi else { return }
         w.wolAttempts = 0
         w.nextWolAt = now + Self.ns(w.config.wolDelay)
+    }
+
+    /// Clears all Wi-Fi retry timers and per-service backoffs for an explicit user switch/retry, and
+    /// restarts Bonjour discovery if no matching candidate is currently visible (recovering a browser
+    /// that stalled across a USB or interface teardown).
+    func resetWiFiForRedial() {
+        guard let w = wifi else { return }
+        w.graceUntil = 0
+        w.backoffUntil = 0
+        w.discoveryRestartAt = 0
+        w.discoveryRetry.reset()
+        for endpoint in w.services.keys { w.services[endpoint]?.clearFailures() }
+        if current == nil, w.discovery != nil {
+            let plan = WiFiDialPlan(hosts: w.hosts, preferring: w.config.lastHost.get(),
+                                    only: w.config.lastHost.selected(), path: w.config.path,
+                                    excluding: w.config.excludeHostIds, versions: versions, secret: storedSecret)
+            if plan.candidates.isEmpty { stopDiscovery() }
+        }
+        resetWakeOnLAN(now: MonotonicClock.now())
     }
 
     /// `stop()`: the loop, the discovery and any dial in flight (its link, if it still comes, is closed).
@@ -445,17 +464,20 @@ extension SessionCore {
             // came may be refused after it.
             for endpoint in w.services.keys { w.services[endpoint]?.clearFailures() }
         case .wifi(let host):
-            if outcome.error == .busy {
+            if let error = outcome.error, error.code == .busy {
                 let delay = Swift.max(w.config.busyBackoff, w.linkFailures.take())
                 w.backoffUntil = now + Self.ns(delay)
-                w.busyHost = host.name
-                log.notice("Wi-Fi: \(host.name, privacy: .public) is busy with another session; next dial in \(delay) s")
+                let reason = error.message.isEmpty ? nil : error.message
+                w.busyHost = (name: host.name, reason: reason)
+                log.notice("Wi-Fi: \(host.name, privacy: .public) is busy (\(reason ?? "no reason given", privacy: .public)); next dial in \(delay) s")
             } else if !outcome.gotHelloAck {
+                w.busyHost = nil
                 let delay = w.linkFailures.take()
                 w.backoffUntil = now + Self.ns(delay)
                 if outcome.wrongHost { penalize(host) }
                 log.notice("Wi-Fi: the link to \(host.name, privacy: .public) ended before HelloAck; next dial in \(delay) s")
             } else {
+                w.busyHost = nil
                 w.linkFailures.reset()
                 w.graceUntil = now + Self.ns(w.config.grace)
             }
@@ -520,7 +542,9 @@ extension SessionCore {
         }
         if w.paused { return nil }
         if w.discoveryState == .denied || w.dialDenied { return .localNetworkDenied }
-        if let busy = w.busyHost, MonotonicClock.now() < w.backoffUntil { return .hostBusy(hostName: busy) }
+        if let busy = w.busyHost, MonotonicClock.now() < w.backoffUntil {
+            return .hostBusy(hostName: busy.name, reason: busy.reason)
+        }
         let gap = { (host: DiscoveredHost) in w.services[host.endpoint]?.versionGap }
         if let next = w.plan.candidates.first(where: { !refuses($0.host) && gap($0.host) == nil }) {
             return .connecting(hostName: next.host.name, interfaces: next.host.interfaceNames)

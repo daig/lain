@@ -13,7 +13,7 @@ public enum ClientStatus: Sendable, Equatable {
     /// which side needs an update.
     case versionMismatch(hostName: String?, gap: VersionGap)
     case localNetworkDenied
-    case hostBusy(hostName: String)
+    case hostBusy(hostName: String, reason: String? = nil)
     /// The Mac's Wi-Fi listener doesn't hold this iPad's key: one USB session pairs again.
     case pairingRefused(hostName: String)
     case connecting(hostName: String, interfaces: [String])
@@ -36,7 +36,7 @@ public enum ClientStatus: Sendable, Equatable {
         case .needsCable(let name): self = .needsCable(hostName: name)
         case .versionMismatch(let name, let gap): self = .versionMismatch(hostName: name, gap: gap)
         case .localNetworkDenied: self = .localNetworkDenied
-        case .hostBusy(let name): self = .hostBusy(hostName: name)
+        case .hostBusy(let name, let reason): self = .hostBusy(hostName: name, reason: reason)
         case .pairingRefused(let name): self = .pairingRefused(hostName: name)
         case .connecting(let name, let interfaces): self = .connecting(hostName: name, interfaces: interfaces)
         case .connected(let info): self = .session(info)
@@ -81,7 +81,8 @@ public enum ClientStatus: Sendable, Equatable {
         case .needsCable(let name): "Found \(name)"
         case .versionMismatch(let name, _): "\(name ?? "The Mac") runs another lain"
         case .localNetworkDenied: "Local Network access is off"
-        case .hostBusy(let name): "\(name) is busy"
+        case .hostBusy(let name, let reason):
+            reason == "paused on the host" ? "\(name) is paused" : "\(name) is busy"
         case .pairingRefused(let name): "\(name) doesn't recognize this \(Self.device)"
         case .connecting(let name, _): "Connecting to \(name)"
         case .connected: "Connected to Mac"
@@ -111,8 +112,8 @@ public enum ClientStatus: Sendable, Equatable {
             Self.isAppleTV
                 ? "Allow lain in Settings › Privacy & Security › Local Network"
                 : "Allow lain in Settings › Privacy & Security › Local Network, or connect the cable"
-        case .hostBusy:
-            "It has another session (a cable connection wins); trying again shortly"
+        case .hostBusy(_, let reason):
+            Self.busyDetail(reason)
         case .pairingRefused:
             Self.isAppleTV
                 ? "Select Re-pair below and paste a new pairing code from this computer"
@@ -162,6 +163,25 @@ public enum ClientStatus: Sendable, Equatable {
         case .network(let interface, let peerToPeer):
             let path = !peerToPeer ? "LAN" : interface?.hasPrefix("awdl") == true ? "AWDL" : "peer-to-peer"
             return "Wi-Fi · " + path + (interface.map { " " + $0 } ?? "")
+        }
+    }
+
+    private static func busyDetail(_ reason: String?) -> String {
+        switch reason {
+        case "paused on the host":
+            "Connections are paused on the host (click Resume Accepting Connections in lain's menu); trying again shortly"
+        case "a USB session is live":
+            "It has a live USB cable session; trying again shortly"
+        case "this iPad is on USB":
+            "This \(device) is attached over USB (a cable connection wins); trying again shortly"
+        case "backing off after capture failures":
+            "Screen capture failed repeatedly on the host; trying again shortly"
+        case "another iPad is connected", "another session is live":
+            "Another client is already connected to it; trying again shortly"
+        case let other? where !other.isEmpty:
+            "\(other.prefix(1).uppercased() + other.dropFirst()); trying again shortly"
+        default:
+            "It isn't accepting connections right now; trying again shortly"
         }
     }
 

@@ -38,7 +38,7 @@ final class WiFiMac: Sendable {
     enum Reply: Sendable, Equatable {
         case helloAck(hostId: String)
         /// `Error(busy)`, then a close after a short drain (as the host does).
-        case busy
+        case busy(String = "another session is live")
         /// A close before `HelloAck`.
         case close
     }
@@ -99,8 +99,8 @@ final class WiFiMac: Sendable {
                     answer.hostId = id
                     answer.hostName = name
                     realtime.send(.helloAck(answer))
-                case .busy:
-                    realtime.send(.error(ErrorMessage(code: .busy, message: "another session is live")))
+                case .busy(let message):
+                    realtime.send(.error(ErrorMessage(code: .busy, message: message)))
                     try? await Task.sleep(for: .milliseconds(200))
                     accepted.link.close()
                 case .close:
@@ -701,14 +701,18 @@ func eventually(within seconds: Double = 5, _ body: () -> Bool) async -> Bool {
 
         // A link that ends before HelloAck is retried after the short failure backoff…
         let first = try #require(await mac.hellos.next())
-        mac.answer(.busy)
+        mac.answer(.busy("paused on the host"))
         let second = try #require(await mac.hellos.next())
         #expect(elapsed(first.at, second.at) < WiFiTimes.busy - 0.1)
-        // …but Error(busy) holds the next dial for at least the busy backoff, and the status says why.
-        #expect(await statuses.first { $0 == .hostBusy(hostName: "Mac mini") } != nil)
-        mac.answer(.helloAck(hostId: mac.hostId))
+        // …but Error(busy) holds the next dial for at least the busy backoff, and the status carries the reason.
+        #expect(await statuses.first { $0 == .hostBusy(hostName: "Mac mini", reason: "paused on the host") } != nil)
+        // A subsequent non-busy close before HelloAck clears the stale busy state instead of keeping it.
+        mac.answer(.close)
         let third = try #require(await mac.hellos.next(within: 5))
         #expect(elapsed(second.at, third.at) >= WiFiTimes.busy)
+        #expect(await statuses.first { $0 == .connecting(hostName: "Mac mini", interfaces: ["lo0"]) } != nil)
+        mac.answer(.helloAck(hostId: mac.hostId))
+        _ = try #require(await mac.hellos.next(within: 5))
         #expect(await statuses.first { isNetwork($0) } != nil)
     }
 
@@ -869,6 +873,76 @@ func eventually(within seconds: Double = 5, _ body: () -> Bool) async -> Bool {
         session.selectHost(nil)
         #expect(await eventually { lastHost.selected() == nil })
         #expect(session.hostList().hosts.first { $0.id == b.hostId }?.isCurrent == true, "automatic keeps the link")
+    }
+
+    /// An explicit host pick recovers a stalled browser (empty host list) immediately instead of staying stuck.
+    @Test func pickingAHostRestartsStalledDiscovery() async throws {
+        let mac = try await WiFiMac(secret: secret, name: "Mac Studio")
+        defer { mac.cancel() }
+        let store = RecordingSecrets([PairingAccounts.mac(mac.hostId): secret])
+        let discoveries = Discoveries([])   // first browser is alive but returns no hosts
+        let statuses = Inbox<ClientSession.Status>()
+        let session = try ClientSession(port: 0, secrets: store, hello: hello, wifi: testWiFi(discoveries)) { statuses.put($0) }
+        defer { session.stop() }
+
+        #expect(await statuses.first { $0 == .searching } != nil)
+        #expect(discoveries.all.count == 1 && !discoveries.all[0].isCancelled)
+
+        // The next browser will see the host; tapping the host should recreate discovery at once.
+        discoveries.show([mac.discovered()])
+        session.selectHost(mac.hostId)
+        #expect(await eventually { discoveries.all.count == 2 && discoveries.all[0].isCancelled })
+        #expect(await mac.hellos.next() != nil)
+        #expect(await statuses.first { isNetwork($0) } != nil)
+    }
+
+    /// An explicit host pick cancels a long discovery retry backoff and searches right away.
+    @Test func pickingAHostClearsDiscoveryRetryBackoff() async throws {
+        let mac = try await WiFiMac(secret: secret, name: "Mac Studio")
+        defer { mac.cancel() }
+        let store = RecordingSecrets([PairingAccounts.mac(mac.hostId): secret])
+        let discoveries = Discoveries([], states: [.failed("defunct")])
+        var config = testWiFi(discoveries)
+        config.discoveryBackoff = 10.0
+        config.maxDiscoveryBackoff = 30.0
+        let statuses = Inbox<ClientSession.Status>()
+        let session = try ClientSession(port: 0, secrets: store, hello: hello, wifi: config) { statuses.put($0) }
+        defer { session.stop() }
+
+        #expect(await eventually { discoveries.all.count == 1 && discoveries.all[0].isCancelled })
+        discoveries.show([mac.discovered()])
+        session.selectHost(mac.hostId)
+        #expect(await eventually(within: 1.5) { discoveries.all.count == 2 })
+        #expect(await mac.hellos.next(within: 2.0) != nil)
+        #expect(await statuses.first { isNetwork($0) } != nil)
+    }
+
+    /// Connecting over USB-C to a host other than the pinned Wi-Fi selection resets the selection to Automatic
+    /// so unplugging the cable hands off to the USB host instead of silently filtering it out.
+    @Test func usbSessionWithDifferentHostClearsPinnedSelectionSoUnplugHandsOffOverWiFi() async throws {
+        let mac = try await WiFiMac(secret: secret, name: "Mac Studio")
+        defer { mac.cancel() }
+        let otherHostId = "9E7F016C-18A5-4C5A-B65A-EF5B06DA2E2C"
+        let store = RecordingSecrets([PairingAccounts.usbHost: secret])
+        let lastHost = LastConnectedHost.memory(otherHostId)
+        lastHost.setSelected(otherHostId)
+        let discoveries = Discoveries([mac.discovered()])
+        let statuses = Inbox<ClientSession.Status>()
+        let session = try ClientSession(port: 0, secrets: store, hello: hello,
+                                        wifi: testWiFi(discoveries, lastHost: lastHost)) { statuses.put($0) }
+        defer { session.stop() }
+
+        let (usb, _, _) = try await HostLink.open(dialer: LoopbackDialer(port: session.port),
+                                                  secrets: InMemorySecretStore(["IPAD": secret]), peerID: "IPAD",
+                                                  allowPairing: false)
+        usb.realtime.send(.helloAck(helloAck(hostId: mac.hostId, name: "Mac Studio")))
+        #expect(await statuses.first { isConfigured($0, via: .usb) } != nil)
+        #expect(lastHost.get() == mac.hostId)
+        #expect(lastHost.selected() == nil)
+
+        usb.close()
+        #expect(await mac.hellos.next() != nil)
+        #expect(await statuses.first { isNetwork($0) } != nil)
     }
 }
 
@@ -1243,6 +1317,14 @@ func isPong(_ message: Message, _ id: UInt32) -> Bool {
         #expect(ClientStatus(.versionMismatch(hostName: "Mac mini", gap: .differentBuilds(version: 4))).detail
                     .contains("different development build of protocol v4"))
         #expect(ClientStatus(.connecting(hostName: "Mac mini", interfaces: ["en0", "awdl0"])).detail == "over Wi-Fi (en0, awdl0)")
+        #expect(ClientStatus(.hostBusy(hostName: "Mac mini", reason: "paused on the host")).title == "Mac mini is paused")
+        #expect(ClientStatus(.hostBusy(hostName: "Mac mini", reason: "paused on the host")).detail.contains("Resume Accepting Connections"))
+        #expect(!ClientStatus(.hostBusy(hostName: "Mac mini", reason: "paused on the host")).detail.contains("cable"))
+        #expect(ClientStatus(.hostBusy(hostName: "Mac mini", reason: "a USB session is live")).detail.contains("USB cable"))
+        #expect(ClientStatus(.hostBusy(hostName: "Mac mini", reason: "this iPad is on USB")).detail.contains("attached over USB"))
+        #expect(ClientStatus(.hostBusy(hostName: "Mac mini", reason: "backing off after capture failures")).detail.contains("capture failed"))
+        #expect(ClientStatus(.hostBusy(hostName: "Mac mini", reason: "another iPad is connected")).detail.contains("Another client"))
+        #expect(!ClientStatus(.hostBusy(hostName: "Mac mini", reason: nil)).detail.contains("cable"))
         #expect(ClientStatus(.pairingRefused(hostName: "Mac mini")).title == "Mac mini doesn't recognize this \(device)")
         #expect(ClientStatus.describe(.usb) == "USB")
         #expect(ClientStatus.describe(.network(interface: "awdl0", peerToPeer: true)) == "Wi-Fi · AWDL awdl0")
